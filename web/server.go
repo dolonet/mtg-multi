@@ -74,6 +74,9 @@ type ServerConfig struct {
 	LongPollTimeout time.Duration
 	// SessionTTL is how much silence makes a session considered abandoned.
 	SessionTTL time.Duration
+	// ResumeTimeout is how long a session waits for a client whose /down
+	// broke off. It must be longer than all the retries of the bridge page.
+	ResumeTimeout time.Duration
 	// MaxBodyBytes caps the /up body. The body is read frame by frame, not
 	// into memory, so the cap bounds how long one request may run rather
 	// than memory. It must not be small: the bridge page batches every frame
@@ -112,6 +115,7 @@ func DefaultServerConfig() ServerConfig {
 	return ServerConfig{
 		LongPollTimeout:    25 * time.Second,
 		SessionTTL:         2 * time.Minute,
+		ResumeTimeout:      30 * time.Second,
 		MaxBodyBytes:       32 * 1024 * 1024,
 		MaxSessions:        512,
 		MaxPending:         2048,
@@ -504,7 +508,8 @@ func (s *Server) hasPending(hash TokenHash) bool {
 }
 
 // addSession stores a new session. It returns false when the table is full.
-// A user at their own cap loses the session that has been silent the longest.
+// A user at their own cap loses a session whose client went away, if there is
+// one, or else the session that has been silent the longest.
 func (s *Server) addSession(hash TokenHash, session *Session) bool {
 	s.mu.Lock()
 
@@ -545,6 +550,7 @@ func (s *Server) evictStalestSessionLocked(user string) *Session {
 		stalest     TokenHash
 		stalestTime time.Time
 		found       bool
+		detached    bool
 	)
 
 	for hash, session := range s.sessions {
@@ -552,8 +558,9 @@ func (s *Server) evictStalestSessionLocked(user string) *Session {
 			continue
 		}
 
-		if seen := session.LastSeen(); !found || seen.Before(stalestTime) {
-			stalest, stalestTime, found = hash, seen, true
+		seen, gone := session.LastSeen(), session.Detached()
+		if !found || (gone && !detached) || (gone == detached && seen.Before(stalestTime)) {
+			stalest, stalestTime, detached, found = hash, seen, gone, true
 		}
 	}
 
@@ -584,9 +591,13 @@ func (s *Server) removeSessionLocked(hash TokenHash) *Session {
 //
 // The token is looked up before the body is read: a request with a
 // well-formed but unknown token costs nothing beyond its headers.
+//
+// A token brings up one session. The page may repeat the request if the
+// answer was lost, and gets the WELCOME of the same session, until the first
+// /up or /down shows that it has one.
 func (s *Server) handleSession(w http.ResponseWriter, r *http.Request, vhost VHost) {
 	hash, ok := carrierToken(r)
-	if !ok || !s.hasPending(hash) {
+	if !ok || (!s.hasPending(hash) && !s.repeatsSession(hash)) {
 		vhost.serveDecoy(w, r)
 
 		return
@@ -600,6 +611,12 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request, vhost VHo
 	}
 
 	issued, ok := s.takePending(hash)
+	if !ok && s.repeatsSession(hash) {
+		writeWelcome(w)
+
+		return
+	}
+
 	if !ok {
 		vhost.serveDecoy(w, r)
 
@@ -615,6 +632,18 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request, vhost VHo
 		return
 	}
 
+	writeWelcome(w)
+}
+
+// repeatsSession reports whether the token has a session that the client has
+// not used yet.
+func (s *Server) repeatsSession(hash TokenHash) bool {
+	session := s.lookup(hash)
+
+	return session != nil && !session.Used()
+}
+
+func writeWelcome(w http.ResponseWriter) {
 	// WELCOME has an EMPTY body. This frame goes straight to Telegram, which
 	// expects it exactly like that: with a version byte inside, the client
 	// gets something it does not expect and goes silent forever (verified
@@ -633,19 +662,36 @@ func (s *Server) handleUp(w http.ResponseWriter, r *http.Request, vhost VHost) {
 		return
 	}
 
+	seq, ok := sequenceNumber(r, headerUpSeq)
 	session := s.lookup(hash)
-	if session == nil || !session.upBusy.CompareAndSwap(false, true) {
+
+	if !ok || seq == 0 || session == nil {
 		vhost.serveDecoy(w, r)
+
+		return
+	}
+
+	if !session.upBusy.CompareAndSwap(false, true) {
+		// The page sends one /up at a time, so the running one is the broken
+		// request this one repeats, and it is about to end.
+		writeRetry(w)
 
 		return
 	}
 
 	defer session.upBusy.Store(false)
 
-	if err := session.Accept(r.Context(), http.MaxBytesReader(w, r.Body, s.cfg.MaxBodyBytes)); err != nil {
-		// The client does not speak our protocol, exceeded the limits or went
-		// away mid-body. Tear the session down: continuing a stream whose sync
-		// is uncertain is worse.
+	err := session.Accept(r.Context(), seq, http.MaxBytesReader(w, r.Body, s.cfg.MaxBodyBytes))
+	if errors.Is(err, ErrInterrupted) {
+		writeRetry(w)
+
+		return
+	}
+
+	if err != nil {
+		// The client does not speak our protocol or exceeded the limits. Tear
+		// the session down: continuing a stream whose sync is uncertain is
+		// worse.
 		s.drop(hash)
 		vhost.serveDecoy(w, r)
 
@@ -658,12 +704,11 @@ func (s *Server) handleUp(w http.ResponseWriter, r *http.Request, vhost VHost) {
 // handleDown returns queued frames, holding the request while the queue is
 // empty.
 //
-// Frames carry no sequence numbers and the client sends no acks, so a frame
-// is delivered exactly when it reaches a live response. If the request is
-// cancelled while waiting, or writing the response fails, the frames may be
-// lost; the session is closed then, so every stream ends explicitly instead
-// of going on with a silent gap. The bridge page treats any failed /down as
-// the end of the session too, so both sides agree.
+// A batch of frames is kept until the next /down acknowledges it. If the
+// request is cancelled while waiting, or writing the response fails, the
+// session waits ResumeTimeout for the client to come back and is closed
+// then: a client that quit must not hold its streams and its place among the
+// user's sessions.
 func (s *Server) handleDown(w http.ResponseWriter, r *http.Request, vhost VHost) {
 	hash, ok := carrierToken(r)
 	if !ok {
@@ -672,14 +717,14 @@ func (s *Server) handleDown(w http.ResponseWriter, r *http.Request, vhost VHost)
 		return
 	}
 
+	ack, ok := sequenceNumber(r, headerDownAck)
 	session := s.lookup(hash)
-	if session == nil || !session.downBusy.CompareAndSwap(false, true) {
+
+	if !ok || session == nil {
 		vhost.serveDecoy(w, r)
 
 		return
 	}
-
-	defer session.downBusy.Store(false)
 
 	if _, err := io.ReadAll(http.MaxBytesReader(w, r.Body, downMaxBytes)); err != nil {
 		vhost.serveDecoy(w, r)
@@ -687,17 +732,44 @@ func (s *Server) handleDown(w http.ResponseWriter, r *http.Request, vhost VHost)
 		return
 	}
 
-	body, err := session.Drain(r.Context(), s.cfg.LongPollTimeout)
-	if err != nil {
+	batch, err := session.Drain(r.Context(), ack, s.cfg.LongPollTimeout)
+
+	switch {
+	case errors.Is(err, ErrSuperseded):
+		writeRetry(w)
+
+		return
+	case errors.Is(err, ErrInterrupted):
+		s.awaitReturn(hash, session, batch)
+		writeRetry(w)
+
+		return
+	case err != nil:
 		s.drop(hash)
 		vhost.serveDecoy(w, r)
 
 		return
 	}
 
-	if err := writeCarrier(w, body); err != nil {
-		s.drop(hash)
+	w.Header().Set(headerDownSeq, strconv.FormatUint(batch.Seq, 10))
+
+	if err := writeCarrier(w, batch.Frames); err != nil {
+		s.awaitReturn(hash, session, batch)
 	}
+}
+
+// awaitReturn closes the session unless its client comes back in time.
+func (s *Server) awaitReturn(hash TokenHash, session *Session, batch Batch) {
+	if !session.Detach(batch) {
+		return
+	}
+
+	time.AfterFunc(s.cfg.ResumeTimeout, func() {
+		// Detach repeated: true only if no /down has come since.
+		if session.Detach(batch) {
+			s.drop(hash)
+		}
+	})
 }
 
 // handleDiag receives a short text message from the page. It is enabled only

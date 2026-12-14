@@ -5,7 +5,6 @@ import (
 	"errors"
 	"io"
 	"net"
-	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -34,6 +33,16 @@ type Session struct {
 	credit map[uint32]uint32
 	// outbound holds frames waiting for the next /down.
 	outbound [][]byte
+	// unacked is the last /down batch, number downSeq, until the client
+	// acknowledges it.
+	unacked []byte
+	downSeq uint64
+	// poll numbers the /down requests, and detached is the number of the one
+	// during which the client went away.
+	poll     uint64
+	detached uint64
+	// used is set by the first /up or /down.
+	used bool
 	// outboundBytes is the queue size. Data waits for room when it reaches
 	// MaxOutboundBytes, so a client that stops fetching cannot make the
 	// server buffer for it without bound.
@@ -46,11 +55,13 @@ type Session struct {
 
 	lastSeen time.Time
 
-	// upBusy and downBusy allow one /up and one /down at a time. The bridge
-	// page never overlaps them, and two parallel bodies would reorder frames
-	// of the same stream.
+	// upBusy allows one /up at a time: two parallel bodies would reorder
+	// frames of the same stream. It also guards upSeq, the number of the last
+	// batch applied in full, and upFrames, the number of frames applied from
+	// the next one.
 	upBusy   atomic.Bool
-	downBusy atomic.Bool
+	upSeq    uint64
+	upFrames int
 }
 
 // Token is the session ID the client carries in the Authorization header.
@@ -79,7 +90,7 @@ const controlHeadroom = 64 * 1024
 //
 // Worst case memory of one session with the defaults: 64 streams x 128 KB of
 // inbound buffer, 1 MB + 64 KB of outbound queue, one 64 KB frame buffer of a
-// running /up and one /down response, about 10 MB. Real sessions hold much
+// running /up and one unacknowledged /down batch, about 10 MB. Real sessions hold much
 // less: buffers grow only while the other side does not read.
 type SessionConfig struct {
 	// MaxStreams caps concurrent logical streams. Telegram Desktop opens one
@@ -149,48 +160,6 @@ func (s *Session) LastSeen() time.Time {
 
 func (s *Session) touch() {
 	s.lastSeen = time.Now()
-}
-
-// Accept reads a /up request body frame by frame and applies the frames.
-//
-// A malformed frame means the client does not speak our protocol, and the
-// error tears the whole session down: continuing to parse a stream whose sync
-// we are not sure about is more dangerous than dropping it. Frames for streams
-// that are already gone are not an error (see deliverData).
-func (s *Session) Accept(ctx context.Context, body io.Reader) error {
-	s.mu.Lock()
-
-	if s.closed {
-		s.mu.Unlock()
-
-		return ErrSessionClosed
-	}
-
-	s.touch()
-	s.mu.Unlock()
-
-	reader := NewFrameReader(body, s.cfg.Limits)
-
-	for count := 0; ; count++ {
-		frame, err := reader.Next()
-
-		switch {
-		case errors.Is(err, io.EOF) && count == 0:
-			return ErrEmptyBatch
-		case errors.Is(err, io.EOF):
-			return nil
-		case err != nil:
-			return err
-		}
-
-		if err := ValidateClientShape(frame); err != nil {
-			return err
-		}
-
-		if err := s.applyFrame(ctx, frame); err != nil {
-			return err
-		}
-	}
 }
 
 func (s *Session) applyFrame(ctx context.Context, frame Frame) error {
@@ -269,8 +238,8 @@ func (s *Session) openStream(id uint32) error {
 // explicitly: dropping the bytes silently would desync MTProto, and waiting
 // longer would stall every other stream of the session.
 //
-// The only error is the cancelled request: the client is gone, the rest of
-// the body is lost with it, and the session must not go on.
+// The only error is the cancelled request, ErrInterrupted: nothing of this
+// payload is delivered then, and the client may send the batch again.
 func (s *Session) deliverData(ctx context.Context, id uint32, payload []byte) error {
 	s.mu.Lock()
 	stream := s.streams[id]
@@ -290,7 +259,7 @@ func (s *Session) deliverData(ctx context.Context, id uint32, payload []byte) er
 
 		return nil
 	default:
-		return err
+		return ErrInterrupted
 	}
 }
 
@@ -458,59 +427,6 @@ func (s *Session) dropStream(streamID uint32) {
 	s.changed.notify()
 }
 
-// ── delivery to the client ──────────────────────────────────────────────────
-
-// Drain takes the queued frames. If the queue is empty, it waits until wait
-// elapses. This is the long poll: without it the client would hammer the
-// server for nothing.
-//
-// Frames are taken only for a request that is still alive: if ctx is
-// cancelled (the client went away, nginx dropped the request), Drain returns
-// the context error and leaves the queue as is. Frames have no sequence
-// numbers or acks, so frames handed to a dead response would be lost without
-// a trace; the caller closes the session in that case instead.
-func (s *Session) Drain(ctx context.Context, wait time.Duration) ([]byte, error) {
-	deadline := time.Now().Add(wait)
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	for {
-		if s.closed {
-			return nil, ErrSessionClosed
-		}
-
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-
-		s.touch()
-
-		if len(s.outbound) > 0 {
-			body := make([]byte, 0, s.outboundBytes)
-			for _, frame := range s.outbound {
-				body = append(body, frame...)
-			}
-
-			s.outbound = s.outbound[:0]
-			s.outboundBytes = 0
-			s.changed.notify() // room for waiting writers
-
-			return body, nil
-		}
-
-		err := s.waitLocked(deadline, ctx.Done())
-
-		switch {
-		case errors.Is(err, os.ErrDeadlineExceeded):
-			// A long poll deadline is normal, not an error: return empty.
-			return nil, nil
-		case err != nil:
-			return nil, ctx.Err()
-		}
-	}
-}
-
 // Close ends the session and all its streams.
 func (s *Session) Close() {
 	s.mu.Lock()
@@ -530,6 +446,7 @@ func (s *Session) Close() {
 
 	s.outbound = nil
 	s.outboundBytes = 0
+	s.unacked = nil
 	// Wake every waiter at once: the long poll and all blocked writers.
 	s.changed.notify()
 	s.mu.Unlock()

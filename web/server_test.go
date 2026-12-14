@@ -2,7 +2,6 @@ package web_test
 
 import (
 	"bytes"
-	"context"
 	"io"
 	"net"
 	"net/http"
@@ -91,6 +90,26 @@ func carrierRequest(path, token string, body []byte) *http.Request {
 	r.RemoteAddr = "127.0.0.1:12345"
 	r.Header.Set("Content-Type", "application/octet-stream")
 	r.Header.Set("Authorization", "Bearer "+token)
+
+	// The first /up and the first /down of a session; see numbered.
+	switch path {
+	case "/api/v1/up":
+		r.Header.Set("X-Up-Seq", "1")
+	case "/api/v1/down":
+		r.Header.Set("X-Down-Ack", "0")
+	}
+
+	return r
+}
+
+// numbered sets the batch number of a carrier request: its own one for /up,
+// the last one received for /down.
+func numbered(r *http.Request, number string) *http.Request {
+	for _, header := range []string{"X-Up-Seq", "X-Down-Ack"} {
+		if r.Header.Get(header) != "" {
+			r.Header.Set(header, number)
+		}
+	}
 
 	return r
 }
@@ -265,14 +284,19 @@ func TestServerRefusesClientWithoutUsableForwardedFor(t *testing.T) {
 	assert.Len(t, logger.warnings(), 1, "the warning is rate limited")
 }
 
-// The token is single-use: one bridge page brings up exactly one session.
+// The token is single-use: one bridge page brings up exactly one session. The
+// page may repeat the request if the answer was lost, but only until it uses
+// the session.
 func TestServerTokenIsSingleUse(t *testing.T) {
 	srv, profile := newTestServer(t, nil)
 
 	token := openSession(t, srv, profile)
+	assert.Equal(t, string(web.Encode(web.FrameWelcome, 0, nil)), hello(t, srv, token))
+	assert.Equal(t, 1, srv.SessionCount())
 
-	rec := do(srv, carrierRequest("/api/v1/session", token, web.Encode(web.FrameHello, 0, []byte{1})))
-	assert.Equal(t, decoyBody, rec.Body.String())
+	do(srv, carrierRequest("/api/v1/up", token, web.Encode(web.FrameOpen, 1, nil)))
+	assert.Equal(t, decoyBody, hello(t, srv, token))
+	assert.Equal(t, 1, srv.SessionCount())
 }
 
 func TestServerRejectsBadCarrierRequests(t *testing.T) {
@@ -475,7 +499,7 @@ func TestServerAcceptsUpBodyUpToMaxBodyBytes(t *testing.T) {
 		assert.Equal(t, "application/octet-stream", rec.Header().Get("Content-Type"))
 		assert.Equal(t, 1, srv.SessionCount())
 
-		rec = do(srv, carrierRequest("/api/v1/up", token, bytes.Repeat(frame, 4)))
+		rec = do(srv, numbered(carrierRequest("/api/v1/up", token, bytes.Repeat(frame, 4)), "2"))
 		assert.Equal(t, decoyBody, rec.Body.String())
 		assert.Equal(t, 0, srv.SessionCount())
 	})
@@ -511,40 +535,6 @@ func TestServerDoesNotReadBodyForUnknownToken(t *testing.T) {
 			assert.Zero(t, body.read.Load())
 		})
 	}
-}
-
-// One /down at a time: two parallel long polls would split the queue between
-// two responses and the client could reorder them.
-func TestServerRejectsParallelDown(t *testing.T) {
-	srv, profile := newTestServer(t, nil, func(cfg *web.ServerConfig) { cfg.LongPollTimeout = time.Second })
-	token := openSession(t, srv, profile)
-
-	first := make(chan *httptest.ResponseRecorder, 1)
-
-	go func() { first <- do(srv, carrierRequest("/api/v1/down", token, nil)) }()
-
-	time.Sleep(200 * time.Millisecond) // the first long poll is waiting by now
-	assert.Equal(t, decoyBody, do(srv, carrierRequest("/api/v1/down", token, nil)).Body.String())
-
-	rec := <-first
-	assert.Equal(t, "application/octet-stream", rec.Header().Get("Content-Type"))
-	assert.Equal(t, 1, srv.SessionCount())
-}
-
-// A long poll whose request is cancelled (the client went away) closes the
-// session: frames have no acks, so going on would risk a silent gap.
-func TestServerDropsSessionWhenDownIsCancelled(t *testing.T) {
-	srv, profile := newTestServer(t, nil, func(cfg *web.ServerConfig) { cfg.LongPollTimeout = 10 * time.Second })
-	token := openSession(t, srv, profile)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	time.AfterFunc(50*time.Millisecond, cancel)
-
-	start := time.Now()
-	do(srv, carrierRequest("/api/v1/down", token, nil).WithContext(ctx))
-
-	assert.Less(t, time.Since(start), 2*time.Second)
-	assert.Equal(t, 0, srv.SessionCount())
 }
 
 func diagRequest(token, body string) *http.Request {
