@@ -6,9 +6,9 @@
 // TelegramWebProxy shim and its polling, fail/status/traffic messages to the
 // port, the /api/v1/session|up|down paths and the fetch options.
 // Changes: a single script instead of telemt's eight modules; the bootstrap
-// token is used as the session token (no separate session token); no
-// sequence numbers, acks or cursors on /up and /down, no retries and no
-// recovery (any failed request ends the bridge), no WebSocket carrier, no
+// token is used as the session token (no separate session token); own batch
+// numbers on /up and acknowledgements on /down, with a plain repeat of the
+// failed request instead of telemt's recovery; no WebSocket carrier, no
 // lanes, no queue limits on the page; the WELCOME frame is passed to
 // Telegram as received, without telemt's shape check; the Android shim passes
 // a received buffer as is instead of splitting it into frames; free-text
@@ -45,12 +45,21 @@
   // proxy settings: a body over a proxy limit gets 413, and a failed /up ends
   // the bridge. One frame is at most 64 KB plus its header, so it always fits.
   const MAX_UP_BYTES = 512 * 1024;
+  // Pauses before the repeats of a request the network has broken, about 12
+  // seconds in total. Each is shortened by up to a half at random, so that
+  // the clients of a restarted proxy do not come back all at once. The server
+  // keeps the session longer than that (ResumeTimeout).
+  const RETRY_DELAYS_MS = [500, 1000, 2000, 4000, 8000];
+  // Answers that say "not now" rather than "no".
+  const RETRY_STATUSES = [408, 429, 502, 503, 504];
 
   let port = null;
   let closed = false;
   let pending = []; // frames waiting to be sent
   let flushing = false;
   let sessionStarted = false; // Telegram's HELLO has already been sent to the server
+  let upSeq = 0; // number of the last batch sent to /up
+  let downAck = 0; // number of the last batch received from /down
   let sessionReady = false; // the server answered WELCOME, the rest may be sent
   let helloTimer = null;
 
@@ -101,17 +110,35 @@
     }
   };
 
-  const post = async (path, body) => {
-    const response = await fetch(ORIGIN + path, {
-      method: 'POST',
-      headers: headers(),
-      body: body ?? new Uint8Array(0),
-      cache: 'no-store',
-      credentials: 'omit',
-      redirect: 'error',
-      // We read the whole response body ourselves; no streaming needed.
-      keepalive: false,
-    });
+  // One attempt. It returns null if the request may be repeated, and throws
+  // if the answer is final.
+  const attempt = async (path, body, extra) => {
+    let response;
+    let data;
+
+    try {
+      response = await fetch(ORIGIN + path, {
+        method: 'POST',
+        headers: { ...headers(), ...extra },
+        body: body ?? new Uint8Array(0),
+        cache: 'no-store',
+        credentials: 'omit',
+        redirect: 'error',
+        // We read the whole response body ourselves; no streaming needed.
+        keepalive: false,
+      });
+      data = new Uint8Array(await response.arrayBuffer());
+    } catch (error) {
+      report('request failed: ' + path + ' ' + error);
+
+      return null;
+    }
+
+    if (RETRY_STATUSES.includes(response.status)) {
+      report('request refused for now: ' + path + ' ' + response.status);
+
+      return null;
+    }
 
     if (!response.ok) throw new Error('bad status ' + response.status);
 
@@ -121,7 +148,25 @@
     // would only add noise.
     if (!type.startsWith('application/octet-stream')) throw new Error('not a carrier response');
 
-    return new Uint8Array(await response.arrayBuffer());
+    return { data, headers: response.headers };
+  };
+
+  // A request with repeats. After a failure we cannot know whether the server
+  // has handled the request, so exactly the same one is sent again: by its
+  // number the server tells a repeat and does not apply it twice.
+  const post = async (path, body, extra) => {
+    for (const delay of RETRY_DELAYS_MS) {
+      const answer = await attempt(path, body, extra);
+      if (answer) return answer;
+
+      await new Promise((resolve) => setTimeout(resolve, delay * (1 - Math.random() / 2)));
+      if (closed) throw new Error('closed');
+    }
+
+    const answer = await attempt(path, body, extra);
+    if (!answer) throw new Error('no connection');
+
+    return answer;
   };
 
   // Client frames are accumulated and sent in batches: one POST per small
@@ -159,7 +204,7 @@
           offset += frame.length;
         }
 
-        await post('/api/v1/up', body);
+        await post('/api/v1/up', body, { 'X-Up-Seq': String(++upSeq) });
 
         if (port) port.postMessage({ t: 'traffic', up: total, down: 0 });
       }
@@ -177,7 +222,14 @@
       let body;
 
       try {
-        body = await post('/api/v1/down', null);
+        const answer = await post('/api/v1/down', null, { 'X-Down-Ack': String(downAck) });
+        const seq = Number(answer.headers.get('X-Down-Seq') ?? NaN);
+
+        // Either the next batch or nothing new.
+        if (seq !== downAck + (answer.data.length > 0 ? 1 : 0)) throw new Error('bad batch number');
+
+        downAck = seq;
+        body = answer.data;
       } catch (error) {
         fail();
 
@@ -215,7 +267,7 @@
     let welcome;
 
     try {
-      welcome = await post('/api/v1/session', hello);
+      welcome = (await post('/api/v1/session', hello)).data;
     } catch (error) {
       fail();
 

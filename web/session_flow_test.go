@@ -3,7 +3,6 @@ package web_test
 import (
 	"bytes"
 	"context"
-	"errors"
 	"io"
 	"os"
 	"testing"
@@ -17,7 +16,7 @@ import (
 func drainFrames(t *testing.T, session *web.Session, wait time.Duration) []web.Frame {
 	t.Helper()
 
-	body, err := session.Drain(context.Background(), wait)
+	body, err := drain(context.Background(), session, wait)
 	require.NoError(t, err)
 
 	if len(body) == 0 {
@@ -152,7 +151,7 @@ func TestSessionInboundBackpressure(t *testing.T) {
 }
 
 // A request cancelled mid-body (the client went away) is an error: the rest
-// of the body is lost, so the session must not go on.
+// of the body is lost, and the client must send the batch again.
 func TestSessionAcceptStopsOnCancelledRequest(t *testing.T) {
 	cfg := web.DefaultSessionConfig()
 	cfg.StreamBufferBytes = web.DataChunkBytes
@@ -167,8 +166,8 @@ func TestSessionAcceptStopsOnCancelledRequest(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 
-	err := session.Accept(ctx, bytes.NewReader(body))
-	assert.ErrorIs(t, err, context.Canceled)
+	err := session.Accept(ctx, 1, bytes.NewReader(body))
+	assert.ErrorIs(t, err, web.ErrInterrupted)
 }
 
 // A full outbound queue makes writers wait for the next /down instead of
@@ -265,7 +264,7 @@ func TestSessionCloseWakesEveryWaiter(t *testing.T) {
 		// first, so keep taking it until the long poll waits on an empty
 		// queue and ends with an error.
 		for {
-			if _, err := session.Drain(context.Background(), time.Minute); err != nil {
+			if _, err := drain(context.Background(), session, time.Minute); err != nil {
 				drained <- err
 
 				return
@@ -331,7 +330,7 @@ func TestSessionDataWakesLongPollDespiteWaitingWriters(t *testing.T) {
 
 	go func() {
 		start := time.Now()
-		_, _ = session.Drain(context.Background(), 10*time.Second)
+		_, _ = drain(context.Background(), session, 10*time.Second)
 		got <- time.Since(start)
 	}()
 
@@ -364,9 +363,8 @@ func TestSessionDrainKeepsFramesForCancelledRequest(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	body, err := session.Drain(ctx, time.Second)
-	require.Error(t, err)
-	assert.True(t, errors.Is(err, context.Canceled))
+	body, err := drain(ctx, session, time.Second)
+	require.ErrorIs(t, err, web.ErrInterrupted)
 	assert.Empty(t, body)
 
 	frames := drainFrames(t, session, time.Second)
@@ -382,8 +380,8 @@ func TestSessionDrainReturnsOnCancel(t *testing.T) {
 	time.AfterFunc(50*time.Millisecond, cancel)
 
 	start := time.Now()
-	_, err := session.Drain(ctx, 10*time.Second)
+	_, err := drain(ctx, session, 10*time.Second)
 
-	require.ErrorIs(t, err, context.Canceled)
+	require.ErrorIs(t, err, web.ErrInterrupted)
 	assert.Less(t, time.Since(start), 2*time.Second)
 }

@@ -6,6 +6,8 @@ import (
 	"io"
 	"net"
 	"os"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -14,9 +16,33 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// accept feeds a /up body to the session the way the server does.
+// numbers is what the client keeps for a session: the number of its last /up
+// batch and of the last /down batch it has received.
+type numbers struct{ up, down atomic.Uint64 }
+
+var clientNumbers sync.Map
+
+func numbersOf(session *web.Session) *numbers {
+	value, _ := clientNumbers.LoadOrStore(session, &numbers{})
+
+	return value.(*numbers) //nolint: forcetypeassert
+}
+
+// accept feeds the next /up body to the session the way the server does.
 func accept(session *web.Session, body []byte) error {
-	return session.Accept(context.Background(), bytes.NewReader(body))
+	return session.Accept(context.Background(), numbersOf(session).up.Add(1), bytes.NewReader(body))
+}
+
+// drain acknowledges the last batch and takes the next one.
+func drain(ctx context.Context, session *web.Session, wait time.Duration) ([]byte, error) {
+	last := &numbersOf(session).down
+
+	batch, err := session.Drain(ctx, last.Load(), wait)
+	if err == nil {
+		last.Store(batch.Seq)
+	}
+
+	return batch.Frames, err
 }
 
 func newTestSession(t *testing.T, handle func(*web.Stream)) *web.Session {
@@ -69,7 +95,7 @@ func TestSessionRoundTrip(t *testing.T) {
 		t.Fatal("stream handler did not run")
 	}
 
-	out, err := session.Drain(context.Background(), time.Second)
+	out, err := drain(context.Background(), session, time.Second)
 	require.NoError(t, err)
 
 	frames, err := web.ParseAll(out, web.DefaultLimits())
@@ -187,7 +213,7 @@ func TestSessionDrainWaitsAndReturnsEmpty(t *testing.T) {
 	session := newTestSession(t, nil)
 
 	start := time.Now()
-	body, err := session.Drain(context.Background(), 200*time.Millisecond)
+	body, err := drain(context.Background(), session, 200*time.Millisecond)
 
 	require.NoError(t, err)
 	assert.Empty(t, body)
