@@ -2,6 +2,7 @@ package web
 
 import (
 	"errors"
+	"fmt"
 	"net"
 	"strings"
 )
@@ -14,6 +15,10 @@ type Settings struct {
 	BindTo string
 	// Host is the domain from the tg://webproxy link.
 	Host string
+	// ExtraHosts are more domains of the same users. Each has its own links:
+	// the capability in a link depends on the domain. They share everything
+	// else: the decoy, the key form and the limits.
+	ExtraHosts []string
 	// SecretMode is the kind of key in the link: dd (default) or plain.
 	SecretMode SecretMode
 	// DecoyDir is a directory with the static site served to everyone who is
@@ -37,6 +42,8 @@ type Settings struct {
 var (
 	// ErrNoHost means the WEB mode is enabled without a domain.
 	ErrNoHost = errors.New("web: host is not set")
+	// ErrBadExtraHost means an extra domain is empty or listed twice.
+	ErrBadExtraHost = errors.New("web: extra host is empty or repeated")
 	// ErrNoSecrets means the WEB mode is enabled without any secret.
 	ErrNoSecrets = errors.New("web: no secrets")
 	// ErrPublicBind means an attempt to expose the plain HTTP listener.
@@ -89,23 +96,18 @@ func Setup(settings Settings, secrets map[string][]byte, handle func(*Stream)) (
 		mode = SecretModeDD
 	}
 
-	profiles, err := BuildProfiles(secrets, host, mode)
-	if err != nil {
-		return nil, "", err
-	}
-
-	table, err := NewProfileTable(profiles)
-	if err != nil {
-		return nil, "", err
-	}
-
 	decoy, err := newDecoy(settings.DecoyDir)
 	if err != nil {
 		return nil, "", err
 	}
 
+	vhosts, err := buildVHosts(append([]string{host}, settings.ExtraHosts...), secrets, mode, decoy)
+	if err != nil {
+		return nil, "", err
+	}
+
 	cfg := DefaultServerConfig()
-	cfg.VHosts = []VHost{{Host: host, Profiles: table, Decoy: decoy, SecretMode: mode}}
+	cfg.VHosts = vhosts
 	cfg.Bridge = DefaultBridge{Diag: settings.Diag && settings.Logger != nil}
 	cfg.Handle = handle
 	cfg.Logger = settings.Logger
@@ -134,6 +136,38 @@ func Setup(settings Settings, secrets map[string][]byte, handle func(*Stream)) (
 	}
 
 	return NewServer(cfg), bind, nil
+}
+
+// buildVHosts makes one domain per host. They share the decoy and the users,
+// but every domain has its own user table: a capability is bound to its
+// domain.
+func buildVHosts(hosts []string, secrets map[string][]byte, mode SecretMode, decoy Decoy) ([]VHost, error) {
+	vhosts := make([]VHost, 0, len(hosts))
+	seen := make(map[string]struct{}, len(hosts))
+
+	for _, host := range hosts {
+		host = strings.ToLower(strings.TrimSpace(host))
+
+		if _, repeated := seen[host]; repeated || host == "" {
+			return nil, fmt.Errorf("%w: %q", ErrBadExtraHost, host)
+		}
+
+		seen[host] = struct{}{}
+
+		profiles, err := BuildProfiles(secrets, host, mode)
+		if err != nil {
+			return nil, err
+		}
+
+		table, err := NewProfileTable(profiles)
+		if err != nil {
+			return nil, err
+		}
+
+		vhosts = append(vhosts, VHost{Host: host, Profiles: table, Decoy: decoy, SecretMode: mode})
+	}
+
+	return vhosts, nil
 }
 
 // checkLoopback refuses to expose the listener: it speaks plain HTTP, and from

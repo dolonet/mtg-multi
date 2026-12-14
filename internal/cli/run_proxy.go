@@ -516,6 +516,7 @@ func startWeb(conf *config.Config, proxy *mtglib.Proxy, logger mtglib.Logger) (*
 	server, bind, err := web.Setup(web.Settings{
 		BindTo:             conf.Web.BindTo,
 		Host:               conf.Web.Host,
+		ExtraHosts:         conf.Web.ExtraHosts,
 		SecretMode:         mode,
 		DecoyDir:           conf.Web.DecoyDir,
 		MaxSessions:        int(conf.Web.MaxSessions.Get(0)),        //nolint: gosec

@@ -97,6 +97,7 @@ type Config struct {
 	Web struct {
 		BindTo             string          `json:"bindTo"`
 		Host               string          `json:"host"`
+		ExtraHosts         []string        `json:"extraHosts"`
 		SecretMode         string          `json:"secretMode"`
 		DecoyDir           string          `json:"decoyDir"`
 		MaxSessions        TypeConcurrency `json:"maxSessions"`
@@ -231,6 +232,21 @@ func (c *Config) validateWeb() error {
 
 	if strings.TrimSpace(c.Web.Host) == "" {
 		return fmt.Errorf("web.host is required when web.bind-to is set")
+	}
+
+	seen := map[string]struct{}{strings.ToLower(strings.TrimSpace(c.Web.Host)): {}}
+
+	for _, extra := range c.Web.ExtraHosts {
+		name := strings.ToLower(strings.TrimSpace(extra))
+		if name == "" {
+			return fmt.Errorf("web.extra-hosts has an empty host")
+		}
+
+		if _, ok := seen[name]; ok {
+			return fmt.Errorf("web.extra-hosts repeats %q", name)
+		}
+
+		seen[name] = struct{}{}
 	}
 
 	switch strings.ToLower(strings.TrimSpace(c.Web.SecretMode)) {
