@@ -3,6 +3,7 @@ package config
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
@@ -169,12 +170,12 @@ func (c *Config) GetDomainFrontingProxyProtocol(defaultValue bool) bool {
 func (c *Config) Validate() error {
 	if len(c.Secrets) == 0 {
 		if !c.Secret.Valid() {
-			return fmt.Errorf("invalid secret %s", c.Secret.String())
+			return errors.New("invalid secret")
 		}
 	} else {
 		for name, s := range c.Secrets {
 			if !s.Valid() {
-				return fmt.Errorf("invalid secret %q: %s", name, s.String())
+				return fmt.Errorf("invalid secret %q", name)
 			}
 		}
 	}
