@@ -5,6 +5,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/dolonet/mtg-multi/web"
@@ -23,12 +24,11 @@ func setupHosts(t *testing.T, secrets map[string][]byte) *web.Server {
 	dir := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "index.html"), []byte(decoyBody), 0o600))
 
-	srv, _, err := web.Setup(web.Settings{
-		BindTo:     "127.0.0.1:18080",
-		Host:       firstHost,
-		ExtraHosts: []string{" Two.Example.com "},
-		DecoyDir:   dir,
-	}, secrets, func(*web.Stream) {})
+	srv, _, err := web.SetupWithExtraHosts(web.Settings{
+		BindTo:   "127.0.0.1:18080",
+		Host:     firstHost,
+		DecoyDir: dir,
+	}, []string{" Two.Example.com "}, secrets, func(*web.Stream) {})
 	require.NoError(t, err)
 	t.Cleanup(srv.Close)
 
@@ -86,12 +86,34 @@ func TestSetupRejectsBadExtraHosts(t *testing.T) {
 		"repeated":     {secondHost, secondHost},
 	} {
 		t.Run(name, func(t *testing.T) {
-			_, _, err := web.Setup(web.Settings{
-				BindTo:     "127.0.0.1:18080",
-				Host:       firstHost,
-				ExtraHosts: hosts,
-			}, map[string][]byte{"alice": []byte(testSecret)}, func(*web.Stream) {})
+			_, _, err := web.SetupWithExtraHosts(web.Settings{
+				BindTo: "127.0.0.1:18080",
+				Host:   firstHost,
+			}, hosts, map[string][]byte{"alice": []byte(testSecret)}, func(*web.Stream) {})
 			assert.Error(t, err)
 		})
+	}
+}
+
+func TestExtraHostsShareSessionLimit(t *testing.T) {
+	srv, _, err := web.SetupWithExtraHosts(web.Settings{
+		BindTo: "127.0.0.1:18080", Host: firstHost, MaxSessionsPerUser: 1,
+	}, []string{secondHost}, map[string][]byte{"alice": []byte(testSecret)}, func(*web.Stream) {})
+	require.NoError(t, err)
+	t.Cleanup(srv.Close)
+	for _, host := range []string{firstHost, secondHost} {
+		rec := bridgeFor(t, srv, host, host, []byte(testSecret))
+		_, tail, ok := strings.Cut(rec.Body.String(), "const TOKEN = '")
+		require.True(t, ok)
+		token, _, ok := strings.Cut(tail, "'")
+		require.True(t, ok)
+		r := carrierRequest("/api/v1/session", token, web.Encode(web.FrameHello, 0, []byte{1}))
+		r.Host = host
+		reply := do(srv, r)
+		frames, err := web.ParseAll(reply.Body.Bytes(), web.DefaultLimits())
+		require.NoError(t, err)
+		require.Len(t, frames, 1)
+		require.Equal(t, web.FrameWelcome, frames[0].Type)
+		require.Equal(t, 1, srv.SessionCount())
 	}
 }

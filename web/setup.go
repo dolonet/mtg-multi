@@ -15,10 +15,6 @@ type Settings struct {
 	BindTo string
 	// Host is the domain from the tg://webproxy link.
 	Host string
-	// ExtraHosts are more domains of the same users. Each has its own links:
-	// the capability in a link depends on the domain. They share everything
-	// else: the decoy, the key form and the limits.
-	ExtraHosts []string
 	// SecretMode is the kind of key in the link: dd (default) or plain.
 	SecretMode SecretMode
 	// DecoyDir is a directory with the static site served to everyone who is
@@ -73,6 +69,12 @@ func BuildProfiles(secrets map[string][]byte, host string, mode SecretMode) ([]P
 // Setup builds the HTTP entry from settings. It returns (nil, "", nil) when
 // the mode is disabled: this is a normal state, not an error.
 func Setup(settings Settings, secrets map[string][]byte, handle func(*Stream)) (*Server, string, error) {
+	return SetupWithExtraHosts(settings, nil, secrets, handle)
+}
+
+// SetupWithExtraHosts serves the same users on additional domains. Each
+// domain has its own links, but session limits are shared across domains.
+func SetupWithExtraHosts(settings Settings, extraHosts []string, secrets map[string][]byte, handle func(*Stream)) (*Server, string, error) {
 	bind := strings.TrimSpace(settings.BindTo)
 	if bind == "" {
 		return nil, "", nil
@@ -101,7 +103,7 @@ func Setup(settings Settings, secrets map[string][]byte, handle func(*Stream)) (
 		return nil, "", err
 	}
 
-	vhosts, err := buildVHosts(append([]string{host}, settings.ExtraHosts...), secrets, mode, decoy)
+	vhosts, err := buildVHosts(append([]string{host}, extraHosts...), secrets, mode, decoy)
 	if err != nil {
 		return nil, "", err
 	}
