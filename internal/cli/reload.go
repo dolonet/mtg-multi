@@ -19,14 +19,7 @@ const reloadHostCheckTimeout = 5 * time.Second
 
 type secretsUpdater interface {
 	UpdateSecrets(secrets map[string]mtglib.Secret) (mtglib.SecretsUpdate, error)
-}
-
-// reloadRecorder is implemented by an updater that publishes the outcome of
-// reloads (*mtglib.Proxy, in /stats). A refused reload keeps the current
-// secrets, and without this an external sync only sees "nothing changed".
-type reloadRecorder interface {
-	RecordReloadSuccess(update mtglib.SecretsUpdate)
-	RecordReloadFailure(stage string)
+	RecordReload(result mtglib.ReloadResult)
 }
 
 // hostResolver is the part of *net.Resolver used to check new hostnames. It
@@ -43,15 +36,10 @@ func reloadSecrets(
 	proxy secretsUpdater,
 	logger mtglib.Logger,
 ) (map[string]mtglib.Secret, error) {
-	recorder, _ := proxy.(reloadRecorder)
-
 	conf, err := readConfig()
 	if err != nil {
 		logger.WarningError("reload: cannot read config, keeping current secrets", err)
-
-		if recorder != nil {
-			recorder.RecordReloadFailure(mtglib.ReloadStageReadConfig)
-		}
+		proxy.RecordReload(mtglib.ReloadReadError)
 
 		return nil, err
 	}
@@ -61,17 +49,12 @@ func reloadSecrets(
 	update, err := proxy.UpdateSecrets(secrets)
 	if err != nil {
 		logger.WarningError("reload: cannot apply secrets, keeping current secrets", err)
-
-		if recorder != nil {
-			recorder.RecordReloadFailure(mtglib.ReloadStageApply)
-		}
+		proxy.RecordReload(mtglib.ReloadApplyError)
 
 		return nil, fmt.Errorf("cannot apply secrets: %w", err)
 	}
 
-	if recorder != nil {
-		recorder.RecordReloadSuccess(update)
-	}
+	proxy.RecordReload(mtglib.ReloadOK)
 
 	logger.
 		BindInt("added", update.Added).

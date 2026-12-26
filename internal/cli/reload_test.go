@@ -20,9 +20,10 @@ import (
 )
 
 type fakeSecretsUpdater struct {
-	mu    sync.Mutex
-	calls []map[string]mtglib.Secret
-	err   error
+	mu      sync.Mutex
+	calls   []map[string]mtglib.Secret
+	results []mtglib.ReloadResult
+	err     error
 }
 
 func (f *fakeSecretsUpdater) UpdateSecrets(secrets map[string]mtglib.Secret) (mtglib.SecretsUpdate, error) {
@@ -32,6 +33,12 @@ func (f *fakeSecretsUpdater) UpdateSecrets(secrets map[string]mtglib.Secret) (mt
 	f.calls = append(f.calls, secrets)
 
 	return mtglib.SecretsUpdate{Added: len(secrets)}, f.err
+}
+
+func (f *fakeSecretsUpdater) RecordReload(result mtglib.ReloadResult) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.results = append(f.results, result)
 }
 
 func (f *fakeSecretsUpdater) callCount() int {
@@ -118,6 +125,8 @@ func TestWatchReloadOnSignal(t *testing.T) {
 
 	cancel()
 	<-done
+
+	assert.Equal(t, []mtglib.ReloadResult{mtglib.ReloadOK, mtglib.ReloadOK}, updater.results)
 }
 
 // fakeResolver resolves the hostnames it knows and fails on the rest. It

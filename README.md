@@ -24,7 +24,7 @@ kill -HUP $(pidof mtg-multi)
 systemctl reload mtg-multi
 ```
 
-Write the new config atomically (to a temporary file, then `mv`), so mtg never reads a half-written file: a truncated file that still parses is applied as is, and every user missing from it is disconnected.
+Before sending `SIGHUP`, write the complete config to a temporary file in the same directory and atomically rename it over the old file. A truncated file can still be valid. Applying it disconnects any missing users.
 
 If a new hostname does not resolve, the secrets are still applied and a warning is logged.
 
@@ -59,23 +59,15 @@ GET /stats
 
 `active_ips` lists the client addresses that have live sessions of the user right now, each address once however many sessions it has (`connections` counts the sessions), sorted with IPv4 first; `[]` when there are none. It is the address mtg sees as the client: the one from the PROXY protocol header with `proxy-protocol-listener`, `X-Forwarded-For` for WEB streams, otherwise the TCP peer, so clients behind a relay show up with the relay's address. An address is added when a session passes the handshake and removed with the last one, so a user removed by `SIGHUP` disappears together with its addresses.
 
-After the first `SIGHUP` the response also has a `reload` object with the outcome of reloads since the start:
+After `run` completes its first `SIGHUP` reload, `/stats` includes a `reload` object.
 
 ```json
-"reload": {
-  "succeeded": 12,
-  "failed": 1,
-  "last_at": "2026-03-29T11:20:00Z",
-  "last_ok": false,
-  "last_error_stage": "read_config",
-  "last_success_at": "2026-03-29T11:10:00Z",
-  "added": 1,
-  "removed": 0,
-  "changed": 2
-}
+{"reload": {"attempts": 3, "last_ok": false, "last_error_stage": "read_config"}}
 ```
 
-A refused reload keeps the current secrets, so `secrets_sha256` alone cannot tell "refused" from "not reloaded yet": `last_ok` can. `last_error_stage` is `read_config` (the file cannot be read or parsed) or `apply` (the secrets are refused). The error text itself is only in the log: a parse error may quote a line of the config, secrets included. `added`, `removed` and `changed` are the counts of the last successful reload. Without any `SIGHUP` there is no `reload` field.
+`attempts` counts completed reloads, including failures and unchanged secrets. A restart resets the counter and removes `reload` until the next attempt finishes. On failure mtg keeps the current secrets. `last_error_stage` is `read_config` if reading or validating the file failed, or `apply` if the proxy or WEB frontend refused the secrets. The stage is omitted on success. Error messages stay out of `/stats`.
+
+To verify a change, send one reload at a time. Note `started_at` and `reload.attempts` (zero if absent) before sending `SIGHUP`. With the same `started_at`, wait for the counter to increase, check `last_ok` and compare `secrets_sha256` with the expected digest. Hash the `name=secret` lines sorted by name with SHA-256, using each full `ee` secret in lowercase hex and a single LF between lines, with no trailing LF. A single `secret` uses the name `default`.
 
 DC labels in Prometheus/StatsD preserve the sign requested by the client: media DCs are negative (`-2`, `-4`, ...). Dashboards that match only positive DC numbers must include the negative ones too.
 
@@ -260,7 +252,7 @@ kill -HUP $(pidof mtg-multi)
 systemctl reload mtg-multi
 ```
 
-Новый конфиг записывайте атомарно (во временный файл, затем `mv`), чтобы mtg не прочитал его наполовину записанным: обрезанный файл, который всё же разбирается, применяется как есть, и все пользователи, которых в нём нет, отключаются.
+Перед отправкой `SIGHUP` запишите весь конфиг во временный файл в том же каталоге и атомарно переименуйте его поверх старого. Обрезанный файл может пройти проверку. Тогда mtg отключит всех отсутствующих в нём пользователей.
 
 Если новый hostname не резолвится, секреты всё равно применяются, в лог пишется предупреждение.
 
@@ -295,23 +287,15 @@ GET /stats
 
 `active_ips` - адреса клиентов, у которых сейчас есть живые сессии пользователя, каждый адрес один раз, сколько бы сессий с него ни было (сессии считает `connections`), IPv4 впереди; `[]`, если сессий нет. Это адрес, который mtg видит как клиента: из заголовка PROXY protocol при `proxy-protocol-listener`, из `X-Forwarded-For` для WEB-потоков, иначе TCP-адрес собеседника, так что клиенты за релеем видны с адресом релея. Адрес добавляется, когда сессия прошла рукопожатие, и уходит вместе с последней, поэтому пользователь, удалённый через `SIGHUP`, исчезает вместе со своими адресами.
 
-После первого `SIGHUP` в ответе появляется объект `reload` с итогом перезагрузок с момента старта:
+После первой завершённой попытки обновить секреты по `SIGHUP` в режиме `run` в ответе `/stats` появляется объект `reload`.
 
 ```json
-"reload": {
-  "succeeded": 12,
-  "failed": 1,
-  "last_at": "2026-03-29T11:20:00Z",
-  "last_ok": false,
-  "last_error_stage": "read_config",
-  "last_success_at": "2026-03-29T11:10:00Z",
-  "added": 1,
-  "removed": 0,
-  "changed": 2
-}
+{"reload": {"attempts": 3, "last_ok": false, "last_error_stage": "read_config"}}
 ```
 
-Отвергнутая перезагрузка оставляет текущие секреты, поэтому по одному `secrets_sha256` не отличить «отвергнута» от «ещё не перечитана» - это видно по `last_ok`. `last_error_stage` - `read_config` (файл не читается или не разбирается) или `apply` (секреты не приняты). Текст ошибки - только в логе: ошибка разбора может процитировать строку конфига вместе с секретом. `added`, `removed` и `changed` - числа последней успешной перезагрузки. Без `SIGHUP` поля `reload` нет.
+`attempts` считает завершённые попытки, включая отказы и обновления без изменений. При перезапуске счётчик обнуляется, а `reload` пропадает до завершения следующей попытки. При отказе mtg сохраняет текущие секреты. Значение `read_config` в поле `last_error_stage` означает ошибку чтения или проверки файла, `apply` — отказ прокси или WEB-сервера принять секреты. При успехе это поле отсутствует. Текст ошибки в `/stats` не попадает.
+
+Проверяйте обновления по одному. Перед отправкой `SIGHUP` запомните `started_at` и `reload.attempts` (ноль при отсутствии поля). Убедитесь, что `started_at` не изменился, дождитесь увеличения счётчика, проверьте `last_ok` и сравните `secrets_sha256` с ожидаемым хешем. Для расчёта SHA-256 отсортируйте строки `имя=секрет` по имени. Используйте полный секрет `ee` в шестнадцатеричном виде с буквами нижнего регистра и один символ LF между строками, без LF в конце. Для одиночного `secret` имя — `default`.
 
 Метки DC в Prometheus/StatsD сохраняют знак из запроса клиента: медиа DC имеют отрицательные номера (`-2`, `-4`, ...). Фильтры дашбордов только по положительным DC должны учитывать и отрицательные.
 

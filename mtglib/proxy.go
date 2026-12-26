@@ -827,14 +827,37 @@ func (p *Proxy) trackSession(ctx *streamContext) bool {
 	return true
 }
 
-// RecordReloadSuccess publishes a successful configuration reload in /stats.
-func (p *Proxy) RecordReloadSuccess(update SecretsUpdate) {
-	p.stats.RecordReloadSuccess(update)
-}
+// ReloadResult describes the outcome of one configuration reload.
+type ReloadResult uint8
 
-// RecordReloadFailure publishes a refused configuration reload in /stats.
-func (p *Proxy) RecordReloadFailure(stage string) {
-	p.stats.RecordReloadFailure(stage)
+const (
+	ReloadOK ReloadResult = iota
+	ReloadReadError
+	ReloadApplyError
+)
+
+// RecordReload publishes a completed reload in /stats. Only fixed stage
+// codes are exposed because a configuration error can contain a secret.
+func (p *Proxy) RecordReload(result ReloadResult) {
+	next := ReloadJSON{Attempts: 1}
+	switch result {
+	case ReloadOK:
+		next.LastOK = true
+	case ReloadReadError:
+		next.LastErrorStage = "read_config"
+	case ReloadApplyError:
+		next.LastErrorStage = "apply"
+	default:
+		return
+	}
+
+	s := p.stats
+	s.reloadMu.Lock()
+	if s.reload != nil {
+		next.Attempts += s.reload.Attempts
+	}
+	s.reload = &next
+	s.reloadMu.Unlock()
 }
 
 // UpdateSecrets replaces the set of secrets without restarting the proxy.

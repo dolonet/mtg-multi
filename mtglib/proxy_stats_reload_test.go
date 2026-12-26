@@ -2,135 +2,92 @@ package mtglib
 
 import (
 	"encoding/json"
-	"net/http"
-	"net/http/httptest"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-func serveStats(t *testing.T, stats *ProxyStats) (StatsResponse, map[string]json.RawMessage) {
-	t.Helper()
-
-	rec := httptest.NewRecorder()
-	stats.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/stats", nil))
-	require.Equal(t, http.StatusOK, rec.Code)
-
-	var resp StatsResponse
-	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
-
-	var raw map[string]json.RawMessage
-	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &raw))
-
-	return resp, raw
-}
-
-// Before the first reload the field is absent, so the response of a proxy
-// that is never reloaded does not change.
-func TestServeHTTPReloadAbsentUntilFirstReload(t *testing.T) {
+// Check the wire response, including which fields are omitted, and the digest
+// of the actual set after a refusal, a change and a successful no-op.
+func TestServeHTTPReload(t *testing.T) {
 	t.Parallel()
 
-	resp, raw := serveStats(t, NewProxyStats())
+	initial := map[string]Secret{"alice": GenerateSecret("example.com")}
+	proxy := newUpdateTestProxy(initial)
+	before := proxy.secretSet.Load().digest()
+	proxy.stats.SetSecretsDigest(before)
 
-	assert.Nil(t, resp.Reload)
-	assert.NotContains(t, raw, "reload")
+	check := func(digest, reload string) {
+		t.Helper()
+
+		var fields map[string]json.RawMessage
+		require.NoError(t, json.Unmarshal(readStats(t, proxy.stats), &fields))
+		var current string
+		require.NoError(t, json.Unmarshal(fields["secrets_sha256"], &current))
+		assert.Equal(t, digest, current)
+
+		if reload == "" {
+			assert.NotContains(t, fields, "reload")
+			return
+		}
+
+		assert.JSONEq(t, reload, string(fields["reload"]))
+	}
+
+	check(before, "")
+	proxy.RecordReload(ReloadReadError)
+	check(before, `{"attempts":1,"last_ok":false,"last_error_stage":"read_config"}`)
+
+	_, err := proxy.UpdateSecrets(nil)
+	require.ErrorIs(t, err, ErrSecretEmpty)
+	proxy.RecordReload(ReloadApplyError)
+	check(before, `{"attempts":2,"last_ok":false,"last_error_stage":"apply"}`)
+
+	changed := map[string]Secret{"alice": GenerateSecret("example.com")}
+	_, err = proxy.UpdateSecrets(changed)
+	require.NoError(t, err)
+	after := newSecretSet(changed).digest()
+	require.NotEqual(t, before, after)
+	proxy.RecordReload(ReloadOK)
+	check(after, `{"attempts":3,"last_ok":true}`)
+
+	_, err = proxy.UpdateSecrets(changed)
+	require.NoError(t, err)
+	proxy.RecordReload(ReloadOK)
+	check(after, `{"attempts":4,"last_ok":true}`)
+
+	proxy.RecordReload(ReloadReadError)
+	check(after, `{"attempts":5,"last_ok":false,"last_error_stage":"read_config"}`)
 }
 
-func TestServeHTTPReloadSuccess(t *testing.T) {
+func TestConcurrentReloadStats(t *testing.T) {
 	t.Parallel()
 
-	stats := NewProxyStats()
-	stats.RecordReloadSuccess(SecretsUpdate{Added: 2, Removed: 1, Changed: 3, ClosedSessions: 4})
+	proxy := &Proxy{stats: NewProxyStats()}
+	var writers sync.WaitGroup
 
-	resp, _ := serveStats(t, stats)
+	for range 2 {
+		writers.Go(func() {
+			for range 100 {
+				proxy.RecordReload(ReloadOK)
+				proxy.RecordReload(ReloadApplyError)
+			}
+		})
+	}
 
-	require.NotNil(t, resp.Reload)
-	assert.Equal(t, int64(1), resp.Reload.Succeeded)
-	assert.Equal(t, int64(0), resp.Reload.Failed)
-	assert.True(t, resp.Reload.LastOK)
-	assert.Empty(t, resp.Reload.LastErrorStage)
-	assert.False(t, resp.Reload.LastAt.IsZero())
-	require.NotNil(t, resp.Reload.LastSuccessAt)
-	assert.True(t, resp.Reload.LastSuccessAt.Equal(resp.Reload.LastAt))
-	assert.Equal(t, 2, resp.Reload.Added)
-	assert.Equal(t, 1, resp.Reload.Removed)
-	assert.Equal(t, 3, resp.Reload.Changed)
-}
+	for range 50 {
+		var resp StatsResponse
+		require.NoError(t, json.Unmarshal(readStats(t, proxy.stats), &resp))
+		if r := resp.Reload; r != nil {
+			assert.Equal(t, r.LastOK, r.LastErrorStage == "")
+		}
+	}
 
-// A refused reload keeps the current secrets: secrets_sha256 does not change,
-// and only last_ok tells an external sync that its config has not been taken.
-// The counts of the last successful reload stay.
-func TestServeHTTPReloadFailureAfterSuccess(t *testing.T) {
-	t.Parallel()
+	writers.Wait()
 
-	stats := NewProxyStats()
-	stats.RecordReloadSuccess(SecretsUpdate{Added: 2})
-	stats.RecordReloadFailure(ReloadStageReadConfig)
-
-	resp, _ := serveStats(t, stats)
-
-	require.NotNil(t, resp.Reload)
-	assert.Equal(t, int64(1), resp.Reload.Succeeded)
-	assert.Equal(t, int64(1), resp.Reload.Failed)
-	assert.False(t, resp.Reload.LastOK)
-	assert.Equal(t, ReloadStageReadConfig, resp.Reload.LastErrorStage)
-	require.NotNil(t, resp.Reload.LastSuccessAt)
-	assert.False(t, resp.Reload.LastAt.Before(*resp.Reload.LastSuccessAt))
-	assert.Equal(t, 2, resp.Reload.Added)
-}
-
-func TestServeHTTPReloadFailureFirst(t *testing.T) {
-	t.Parallel()
-
-	stats := NewProxyStats()
-	stats.RecordReloadFailure(ReloadStageApply)
-
-	resp, raw := serveStats(t, stats)
-
-	require.NotNil(t, resp.Reload)
-	assert.Equal(t, int64(1), resp.Reload.Failed)
-	assert.False(t, resp.Reload.LastOK)
-	assert.Equal(t, ReloadStageApply, resp.Reload.LastErrorStage)
-	assert.Nil(t, resp.Reload.LastSuccessAt)
-
-	var reload map[string]json.RawMessage
-	require.NoError(t, json.Unmarshal(raw["reload"], &reload))
-	assert.NotContains(t, reload, "last_success_at")
-}
-
-// A success after a failure clears the error stage.
-func TestServeHTTPReloadRecovers(t *testing.T) {
-	t.Parallel()
-
-	stats := NewProxyStats()
-	stats.RecordReloadFailure(ReloadStageApply)
-	stats.RecordReloadSuccess(SecretsUpdate{Removed: 1})
-
-	resp, _ := serveStats(t, stats)
-
-	require.NotNil(t, resp.Reload)
-	assert.True(t, resp.Reload.LastOK)
-	assert.Empty(t, resp.Reload.LastErrorStage)
-	assert.Equal(t, int64(1), resp.Reload.Succeeded)
-	assert.Equal(t, int64(1), resp.Reload.Failed)
-	assert.Equal(t, 1, resp.Reload.Removed)
-}
-
-// The snapshot is a copy: a reload recorded while a response is being
-// encoded does not change it.
-func TestReloadSnapshotIsACopy(t *testing.T) {
-	t.Parallel()
-
-	stats := NewProxyStats()
-	stats.RecordReloadSuccess(SecretsUpdate{Added: 1})
-
-	snap := stats.reloadSnapshot()
-	at := *snap.LastSuccessAt
-
-	stats.RecordReloadSuccess(SecretsUpdate{Added: 5})
-
-	assert.Equal(t, 1, snap.Added)
-	assert.Equal(t, int64(1), snap.Succeeded)
-	assert.True(t, snap.LastSuccessAt.Equal(at))
+	var final StatsResponse
+	require.NoError(t, json.Unmarshal(readStats(t, proxy.stats), &final))
+	assert.Equal(t, &ReloadJSON{Attempts: 400, LastErrorStage: "apply"}, final.Reload)
 }
