@@ -27,35 +27,34 @@ func Relay(ctx context.Context, log Logger, telegramConn, clientConn essentials.
 	go func() {
 		defer close(closeChan)
 
-		pump(log, telegramConn, clientConn, "client -> telegram")
+		pump(log, cancel, telegramConn, clientConn, "client -> telegram")
 	}()
 
-	pump(log, clientConn, telegramConn, "telegram -> client")
+	pump(log, cancel, clientConn, telegramConn, "telegram -> client")
 
 	<-closeChan
 }
 
-func pump(log Logger, src, dst essentials.Conn, direction string) {
+func pump(log Logger, cancel context.CancelFunc, dst, src essentials.Conn, direction string) {
 	buf := acquireBuffer()
 	defer releaseBuffer(buf)
 
 	defer src.CloseRead() //nolint: errcheck
-	defer func() {
-		// A failed CloseWrite can mean that data accepted by Write was
-		// never delivered (e.g. a FakeTLS tail that could not be flushed).
-		if err := dst.CloseWrite(); err != nil && !errors.Is(err, net.ErrClosed) {
+
+	// EOF on src only finishes this direction. The peer may still send a reply.
+	n, err := io.CopyBuffer(dst, src, *buf)
+	if err != nil {
+		// A failed copy must also unblock the opposite direction.
+		cancel()
+		log.Printf("%s has been finished (written %d bytes): %v", direction, n, err)
+	} else {
+		log.Printf("%s has been finished", direction)
+	}
+
+	if err := dst.CloseWrite(); err != nil {
+		cancel()
+		if !errors.Is(err, net.ErrClosed) {
 			log.Printf("%s: cannot close write side: %v", direction, err)
 		}
-	}()
-
-	n, err := io.CopyBuffer(src, dst, *buf)
-
-	switch {
-	case err == nil:
-		log.Printf("%s has been finished", direction)
-	case errors.Is(err, io.EOF):
-		log.Printf("%s has been finished because of EOF. Written %d bytes", direction, n)
-	default:
-		log.Printf("%s has been finished (written %d bytes): %v", direction, n, err)
 	}
 }
