@@ -1,24 +1,19 @@
-# Security Policy
+# Security policy
 
-## Supported Versions
+## Reporting a vulnerability
 
-We support 2 tracks: 2.x and 1.x
+Please [report a vulnerability privately](https://github.com/dolonet/mtg-multi/security/advisories/new)
+to the mtg-multi maintainers. Include the affected version, what you
+observed, the impact and, if possible, a minimal example using test data.
 
-| Version | Supported          |
-| ------- | ------------------ |
-| 2.x     | :white_check_mark: |
-| 1.x     | :interrobang:      |
-| < 1.0   | :x:                |
+Keep security reports out of public issues and pull requests. Please
+remove access keys, passwords, connection links and identifying details.
+Avoid attaching full logs or configuration files.
 
-1.x has adtag support. We do not plan any active development there but we guarantee:
+## Versions
 
-1. Regular dependency updates
-2. Updates for Golang versions
-3. Security vulnerability fixes
-4. Merging small PRs
+This repository maintains mtg-multi. Please include the release tag or
+commit you are using. Fixes target the current codebase. This project
+does not maintain separate security branches for older releases.
 
-2.x is in active development and have a full support.
-
-## Reporting a Vulnerability
-
-If you have found a vulnerability, please report about it to nineseconds@yandex.ru, telegram @9seconds or here in issues
+For the original mtg project, see [its security policy](https://github.com/9seconds/mtg/security/policy).
