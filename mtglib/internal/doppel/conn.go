@@ -65,6 +65,9 @@ type connPayload struct {
 	writeDeadline time.Time
 	deadlineTimer *time.Timer
 
+	// emptyClose wakes a sender waiting for the next pacing interval when
+	// flush finds no queued data. A write in progress still has to finish.
+	emptyClose chan struct{}
 	// senderDone is closed when the sender goroutine exits.
 	senderDone chan struct{}
 	flushOnce  sync.Once
@@ -197,6 +200,9 @@ func (c Conn) flush() error {
 	c.p.flushOnce.Do(func() {
 		c.p.writtenCond.L.Lock()
 		c.p.closed = true
+		if c.p.writeStream.Len() == 0 {
+			close(c.p.emptyClose)
+		}
 		c.p.writtenCond.L.Unlock()
 		c.p.writtenCond.Broadcast()
 
@@ -249,6 +255,8 @@ func (c Conn) start() {
 		select {
 		case <-c.p.ctx.Done():
 			return
+		case <-c.p.emptyClose:
+			return
 		case <-timer.C:
 			timer.Reset(c.p.stats.Delay())
 		}
@@ -268,6 +276,7 @@ func (c Conn) start() {
 		}
 
 		n, _ := c.p.writeStream.Read(buf[tls.SizeHeader : tls.SizeHeader+size])
+		last := c.p.closed && c.p.writeStream.Len() == 0
 		c.p.writtenCond.L.Unlock()
 		c.p.writtenCond.Broadcast()
 
@@ -277,6 +286,10 @@ func (c Conn) start() {
 			c.p.writtenCond.L.Unlock()
 			c.p.ctxCancel(err)
 
+			return
+		}
+
+		if last {
 			return
 		}
 	}
@@ -309,6 +322,7 @@ func NewConn(ctx context.Context, conn essentials.Conn, stats Stats) Conn {
 			writtenCond: sync.Cond{
 				L: &sync.Mutex{},
 			},
+			emptyClose: make(chan struct{}),
 			senderDone: make(chan struct{}),
 		},
 	}

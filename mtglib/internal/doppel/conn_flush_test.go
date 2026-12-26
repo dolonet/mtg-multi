@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/dolonet/mtg-multi/essentials"
@@ -142,6 +143,61 @@ func TestConnCloseSendsQueuedData(t *testing.T) {
 
 			_, err = c.Write([]byte{1})
 			assert.ErrorIs(t, err, net.ErrClosed)
+		})
+	}
+}
+
+// Only queued bytes need pacing. An in-flight record must finish before
+// CloseWrite returns, even if it has already left the queue.
+func TestConnCloseWriteDuringPacing(t *testing.T) {
+	for _, stage := range []string{"empty", "queued", "in-flight"} {
+		t.Run(stage, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				local, peer := net.Pipe()
+				defer local.Close() //nolint: errcheck
+				defer peer.Close()  //nolint: errcheck
+
+				// Use a virtual clock. A queued record has time for one
+				// pacing interval before the flush timeout, but not two.
+				stats := Stats{k: 100, lambda: 10_000}
+				if stage == "queued" {
+					stats.lambda = 2_000
+				}
+
+				c := NewConn(t.Context(), essentials.WrapNetConn(local), stats)
+				defer c.Stop()
+
+				if stage == "empty" {
+					require.NoError(t, c.CloseWrite())
+					return
+				}
+
+				payload := []byte("last record")
+				_, err := c.Write(payload)
+				require.NoError(t, err)
+
+				if stage == "queued" {
+					start := time.Now()
+					go io.Copy(io.Discard, peer) //nolint: errcheck
+					require.NoError(t, c.CloseWrite())
+					require.Greater(t, time.Since(start), time.Second)
+					return
+				}
+
+				// Read just the header so the sender is blocked in Write.
+				_, err = io.ReadFull(peer, make([]byte, tls.SizeHeader))
+				require.NoError(t, err)
+
+				closed := make(chan error, 1)
+				go func() { closed <- c.CloseWrite() }()
+				synctest.Wait()
+				require.Empty(t, closed)
+
+				got, err := io.ReadAll(peer)
+				require.NoError(t, err)
+				require.Equal(t, payload, got)
+				require.NoError(t, <-closed)
+			})
 		})
 	}
 }
