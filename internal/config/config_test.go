@@ -214,11 +214,21 @@ func (suite *ConfigTestSuite) TestWeb() {
 // The WEB listener speaks plain HTTP, so it must never be exposed, and the
 // rest of the section is checked only when the mode is enabled.
 func (suite *ConfigTestSuite) TestWebInvalid() {
-	for _, name := range []string{"web_public_bind.toml", "web_no_host.toml", "web_bad_mode.toml"} {
+	for _, name := range []string{"web_public_bind.toml", "web_no_host.toml", "web_bad_mode.toml",
+		"web_dup_hosts.toml", "web_empty_extra_host.toml",
+	} {
 		conf, err := config.Parse(suite.ReadConfig(name))
 		suite.NoError(err, name)
 		suite.Error(conf.Validate(), name)
 	}
+}
+
+func (suite *ConfigTestSuite) TestWebExtraHosts() {
+	conf, err := config.Parse(suite.ReadConfig("web_extra_hosts.toml"))
+	suite.NoError(err)
+	suite.NoError(conf.Validate())
+	suite.Equal("one.example.com", conf.Web.Host)
+	suite.Equal([]string{"two.example.com", "three.example.com"}, conf.Web.ExtraHosts)
 }
 
 func (suite *ConfigTestSuite) TestWebDisabledByDefault() {

@@ -1,0 +1,7 @@
+secret = "7oe1GqLy6TBc38CV3jx7q09nb29nbGUuY29t"
+bind-to = "0.0.0.0:3128"
+
+[web]
+bind-to = "127.0.0.1:18080"
+host = "one.example.com"
+extra-hosts = ["two.example.com", "ONE.example.com"]

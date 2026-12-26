@@ -554,6 +554,11 @@ dcs = [1, 2, 3, 4, 5]
 bind-to = ""
 # Domain from the tg://webproxy link, served by the reverse proxy.
 host = ""
+# More domains of the same users, for example one behind a relay and one that
+# points at this server directly. Each domain needs its own links: a link works
+# only on the domain it names. The decoy, the key kind and the limits below are
+# shared, so max-sessions-per-user counts a user's sessions on all domains.
+extra-hosts = []
 # Key kind in the link: dd (default) or plain.
 secret-mode = "dd"
 # Static site for everyone else, served like nginx serves static files (no
