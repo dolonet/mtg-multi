@@ -1,6 +1,7 @@
 package web
 
 import (
+	"context"
 	"io"
 	"net"
 	"sync"
@@ -47,6 +48,7 @@ type Stream struct {
 	consumedMu sync.Mutex
 	consumed   uint32
 
+	session   context.Context
 	closeOnce sync.Once
 }
 
@@ -73,6 +75,15 @@ func newStream(id uint32, sink streamSink, clientIP net.IP, bufferCapacity int) 
 		local:  &net.TCPAddr{IP: net.IPv4zero, Port: 443},
 		remote: remote,
 	}
+}
+
+// AfterSessionClose runs f on full session shutdown. A stream CLOSE only
+// finishes the request, and the reply can still be in flight.
+func (s *Stream) AfterSessionClose(f func()) func() bool {
+	if s.session == nil {
+		return nil
+	}
+	return context.AfterFunc(s.session, f)
 }
 
 // ID returns the logical stream number.

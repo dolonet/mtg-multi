@@ -14,6 +14,7 @@ import (
 type streamContext struct {
 	ctx          context.Context
 	ctxCancel    context.CancelFunc
+	stopSession  func() bool
 	clientConn   essentials.Conn
 	telegramConn essentials.Conn
 	// rawConn is the original client connection. Unlike clientConn it is never
@@ -71,6 +72,9 @@ func (s *streamContext) Value(key any) any {
 }
 
 func (s *streamContext) Close() {
+	if s.stopSession != nil {
+		s.stopSession()
+	}
 	s.ctxCancel()
 
 	if s.clientConn != nil {
@@ -116,5 +120,10 @@ func newStreamContext(ctx context.Context, logger Logger, clientConn essentials.
 		BindStr("stream-id", streamCtx.streamID).
 		BindStr("client-ip", streamCtx.ClientIP().String())
 
+	// A closed WEB session must abort a pending reverse read even when the
+	// stream has already sent EOF and cannot report another read error.
+	if stream, ok := clientConn.(interface{ AfterSessionClose(func()) func() bool }); ok {
+		streamCtx.stopSession = stream.AfterSessionClose(cancel)
+	}
 	return streamCtx
 }

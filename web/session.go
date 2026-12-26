@@ -19,6 +19,9 @@ import (
 // which is what sets it apart from a regular socket, where the kernel keeps the
 // state.
 type Session struct {
+	lifetime context.Context
+	cancel   context.CancelFunc
+
 	token    Token
 	profile  Profile
 	clientIP net.IP
@@ -120,7 +123,10 @@ func NewSession(token Token, profile Profile, clientIP net.IP, cfg SessionConfig
 	cfg.StreamBufferBytes = max(cfg.StreamBufferBytes, cfg.Limits.MaxFramePayloadLen)
 	cfg.MaxOutboundBytes = max(cfg.MaxOutboundBytes, HeaderBytes+DataChunkBytes)
 
+	lifetime, cancel := context.WithCancel(context.Background())
 	return &Session{
+		lifetime: lifetime,
+		cancel:   cancel,
 		token:    token,
 		profile:  profile,
 		clientIP: clientIP,
@@ -247,6 +253,7 @@ func (s *Session) openStream(id uint32) error {
 	}
 
 	stream := newStream(id, s, s.clientIP, s.cfg.StreamBufferBytes)
+	stream.session = s.lifetime
 	s.streams[id] = stream
 	s.credit[id] = InitialStreamWindow
 	s.mu.Unlock()
@@ -533,6 +540,7 @@ func (s *Session) Close() {
 	// Wake every waiter at once: the long poll and all blocked writers.
 	s.changed.notify()
 	s.mu.Unlock()
+	s.cancel()
 
 	for _, stream := range streams {
 		stream.finish(ErrSessionClosed)
