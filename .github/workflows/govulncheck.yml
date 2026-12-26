@@ -35,6 +35,8 @@ jobs:
       uses: actions/setup-go@v6
       with:
         go-version-file: go.mod
+        # The runner image may lag behind a Go security release.
+        check-latest: true
         cache: true
 
     - name: Check for vulnerabilities
