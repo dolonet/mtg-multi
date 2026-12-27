@@ -26,6 +26,8 @@ systemctl reload mtg-multi
 
 Before sending `SIGHUP`, write the complete config to a temporary file in the same directory and atomically rename it over the old file. A truncated file can still be valid. Applying it disconnects any missing users.
 
+**Docker.** With the default command, mount a dedicated directory containing `config.toml` at `/config` (for example, `--mount type=bind,src=/etc/mtg,dst=/config,readonly`). If you bind-mount just the file and replace it atomically on the host, the container can still see the old file. A reload can then succeed with the old keys. If `/stats` is enabled, compare `secrets_sha256` with the expected digest as described below.
+
 If a new hostname does not resolve, the secrets are still applied and a warning is logged.
 
 Note: `SIGHUP` no longer terminates mtg, both for `run` and `simple-run`, including a foreground process when its terminal is closed. Stop it with `SIGINT` or `SIGTERM`.
@@ -68,6 +70,8 @@ After `run` completes its first `SIGHUP` reload, `/stats` includes a `reload` ob
 `attempts` counts completed reloads, including failures and unchanged secrets. A restart resets the counter and removes `reload` until the next attempt finishes. On failure mtg keeps the current secrets. `last_error_stage` is `read_config` if reading or validating the file failed, or `apply` if the proxy or WEB frontend refused the secrets. The stage is omitted on success. Error messages stay out of `/stats`.
 
 To verify a change, send one reload at a time. Note `started_at` and `reload.attempts` (zero if absent) before sending `SIGHUP`. With the same `started_at`, wait for the counter to increase, check `last_ok` and compare `secrets_sha256` with the expected digest. Hash the `name=secret` lines sorted by name with SHA-256, using each full `ee` secret in lowercase hex and a single LF between lines, with no trailing LF. A single `secret` uses the name `default`.
+
+Changing only the FakeTLS hostname changes the digest but leaves the WEB link valid. To revoke WEB access, remove or replace the old 16-byte key everywhere it is configured. If `[secrets]` is empty or absent, mtg uses the top-level `secret`. With no valid keys, the reload fails and existing access stays in effect.
 
 DC labels in Prometheus/StatsD preserve the sign requested by the client: media DCs are negative (`-2`, `-4`, ...). Dashboards that match only positive DC numbers must include the negative ones too.
 
@@ -254,6 +258,8 @@ systemctl reload mtg-multi
 
 Перед отправкой `SIGHUP` запишите весь конфиг во временный файл в том же каталоге и атомарно переименуйте его поверх старого. Обрезанный файл может пройти проверку. Тогда mtg отключит всех отсутствующих в нём пользователей.
 
+**Docker.** При стандартном запуске смонтируйте отдельный каталог с `config.toml` в `/config` (например, `--mount type=bind,src=/etc/mtg,dst=/config,readonly`). Если смонтировать только файл и атомарно заменить его на хосте, контейнер может по-прежнему видеть старый файл. Перечитывание может пройти успешно с прежними ключами. Если включён `/stats`, сравните `secrets_sha256` с ожидаемым хешем, как описано ниже.
+
 Если новый hostname не резолвится, секреты всё равно применяются, в лог пишется предупреждение.
 
 Внимание: `SIGHUP` больше не завершает mtg - ни `run`, ни `simple-run`, в том числе процесс на переднем плане при закрытии терминала. Останавливайте его через `SIGINT` или `SIGTERM`.
@@ -296,6 +302,8 @@ GET /stats
 `attempts` считает завершённые попытки, включая отказы и обновления без изменений. При перезапуске счётчик обнуляется, а `reload` пропадает до завершения следующей попытки. При отказе mtg сохраняет текущие секреты. Значение `read_config` в поле `last_error_stage` означает ошибку чтения или проверки файла, `apply` — отказ прокси или WEB-сервера принять секреты. При успехе это поле отсутствует. Текст ошибки в `/stats` не попадает.
 
 Проверяйте обновления по одному. Перед отправкой `SIGHUP` запомните `started_at` и `reload.attempts` (ноль при отсутствии поля). Убедитесь, что `started_at` не изменился, дождитесь увеличения счётчика, проверьте `last_ok` и сравните `secrets_sha256` с ожидаемым хешем. Для расчёта SHA-256 отсортируйте строки `имя=секрет` по имени. Используйте полный секрет `ee` в шестнадцатеричном виде с буквами нижнего регистра и один символ LF между строками, без LF в конце. Для одиночного `secret` имя — `default`.
+
+Смена только имени хоста FakeTLS меняет хеш, но оставляет WEB-ссылку действующей. Чтобы отозвать WEB-доступ, удалите или замените старый 16-байтовый ключ везде, где он указан. Если таблица `[secrets]` пуста или отсутствует, mtg использует корневой `secret`. Без действующих ключей перечитывание завершится ошибкой, и прежний доступ сохранится.
 
 Метки DC в Prometheus/StatsD сохраняют знак из запроса клиента: медиа DC имеют отрицательные номера (`-2`, `-4`, ...). Фильтры дашбордов только по положительным DC должны учитывать и отрицательные.
 
