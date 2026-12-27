@@ -87,6 +87,15 @@ func (suite *ConfigTestSuite) TestParseNonStringBind() {
 	suite.Error(err)
 }
 
+// A TOML value that JSON cannot encode must not terminate the proxy on SIGHUP.
+func (suite *ConfigTestSuite) TestParseNonFiniteBind() {
+	for _, v := range []string{"nan", "+inf", "-inf"} {
+		conf, err := config.Parse([]byte("bind-to = " + v))
+		suite.Error(err, v)
+		suite.Nil(conf, v)
+	}
+}
+
 func (suite *ConfigTestSuite) TestValidateDuplicateBindAddrs() {
 	conf, err := config.Parse(suite.ReadConfig("duplicate_bind.toml"))
 	suite.NoError(err)
