@@ -56,6 +56,11 @@ func reloadSecrets(
 
 	proxy.RecordReload(mtglib.ReloadOK)
 
+	message := "reload: secrets have been updated"
+	if update.Added == 0 && update.Removed == 0 && update.Changed == 0 {
+		message = "reload: secrets unchanged"
+	}
+
 	logger.
 		BindInt("added", update.Added).
 		BindInt("removed", update.Removed).
@@ -63,7 +68,7 @@ func reloadSecrets(
 		BindInt("closed_sessions", update.ClosedSessions).
 		// Warning, not Info: by default mtg logs warnings only, and an
 		// operator needs to see the result of every reload.
-		Warning("reload: secrets have been updated")
+		Warning(message)
 
 	return secrets, nil
 }

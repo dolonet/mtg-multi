@@ -84,6 +84,29 @@ func TestWatchReloadUpdatesWebUsers(t *testing.T) {
 	<-done
 }
 
+func TestReloadWithWebHostChangeKeepsLinkUntilKeyRotation(t *testing.T) {
+	t.Parallel()
+
+	alice := mtglib.GenerateSecret("old.example.com")
+	srv := newReloadWebServer(t, map[string]mtglib.Secret{"alice": alice})
+	log := newRecordingLogger()
+	updater := reloadWithWeb{proxy: &fakeSecretsUpdater{}, web: srv, logger: log}
+	require.True(t, webLinkOpens(t, srv, alice))
+
+	moved := alice
+	moved.Host = "new.example.com"
+	_, err := updater.UpdateSecrets(map[string]mtglib.Secret{"alice": moved})
+	require.NoError(t, err)
+	assert.True(t, webLinkOpens(t, srv, alice))
+	assert.Equal(t, []string{"reload: web user list applied"}, log.recorded())
+
+	rotated := mtglib.GenerateSecret(moved.Host)
+	_, err = updater.UpdateSecrets(map[string]mtglib.Secret{"alice": rotated})
+	require.NoError(t, err)
+	assert.False(t, webLinkOpens(t, srv, alice))
+	assert.True(t, webLinkOpens(t, srv, rotated))
+}
+
 // A set the WEB side cannot take (two users with one key) is refused before
 // the proxy changes, so both keep the current secrets.
 func TestReloadWithWebRefusedByWebKeepsProxy(t *testing.T) {
