@@ -106,11 +106,24 @@ var (
 type Doctor struct {
 	conf *config.Config
 
-	ConfigPath      string `kong:"arg,required,type='existingfile',help='Path to the configuration file.',name='config-path'"`                                                                       //nolint: lll
+	ConfigPath      string `kong:"arg,required,type='existingfile',help='Path to the configuration file.',name='config-path'"` //nolint: lll
+	ConfigOnly      bool   `kong:"help='Check configuration including unknown options without network requests.',name='config-only'"`
 	SkipNativeCheck bool   `kong:"help='Skip the native network connectivity check (useful when proxy chaining is configured and direct egress is not expected to work).',name='skip-native-check'"` //nolint: lll
 }
 
 func (d *Doctor) Run(cli *CLI, version string) error {
+	if d.ConfigOnly {
+		data, err := os.ReadFile(d.ConfigPath)
+		if err != nil {
+			return errors.New("cannot read configuration file")
+		}
+		if err := config.Check(data); err != nil {
+			return err
+		}
+		fmt.Println("Configuration file passed basic checks")
+		return nil
+	}
+
 	conf, err := utils.ReadConfig(d.ConfigPath)
 	if err != nil {
 		return fmt.Errorf("cannot init config: %w", err)

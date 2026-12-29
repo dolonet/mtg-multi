@@ -124,17 +124,20 @@ type tomlConfig struct {
 }
 
 func Parse(rawData []byte) (*Config, error) {
-	tomlConf := &tomlConfig{}
+	var raw tomlConfig
+	if err := toml.Unmarshal(rawData, &raw); err != nil {
+		return nil, fmt.Errorf("cannot parse toml config: %w", err)
+	}
+	return raw.config()
+}
+
+func (tomlConf *tomlConfig) config() (*Config, error) {
 	jsonBuf := &bytes.Buffer{}
 	conf := &Config{}
 
 	jsonEncoder := json.NewEncoder(jsonBuf)
 	jsonEncoder.SetEscapeHTML(false)
 	jsonEncoder.SetIndent("", "")
-
-	if err := toml.Unmarshal(rawData, tomlConf); err != nil {
-		return nil, fmt.Errorf("cannot parse toml config: %w", err)
-	}
 
 	switch v := tomlConf.BindTo.(type) {
 	case string:

@@ -238,6 +238,14 @@ Run:
 mtg-multi run /etc/mtg/config.toml
 ```
 
+Use `mtg-multi doctor --config-only /etc/mtg/config.toml` before starting
+or reloading the proxy. This local check reports unknown TOML options
+and exits with a nonzero status on errors. For example, `proxies` belongs
+under `[network]`. The regular loader ignores a top-level `proxies` entry,
+so the proxy would connect directly. The check makes no network requests
+and does not test port availability, connectivity or whether the running
+proxy can apply an update.
+
 See [example.config.toml](example.config.toml) for all available options.
 
 ---
@@ -413,5 +421,14 @@ bob   = "ee..."
 ```console
 mtg-multi run /etc/mtg/config.toml
 ```
+
+Перед запуском или перечитыванием файла выполните
+`mtg-multi doctor --config-only /etc/mtg/config.toml`. Команда находит
+неизвестные параметры TOML и при ошибке возвращает ненулевой код.
+Например, указывайте `proxies` в разделе `[network]`. При обычном запуске
+программа игнорирует `proxies` в корне файла и подключается напрямую.
+Команда не обращается к сети. Она не проверяет доступность портов,
+соединения с серверами и возможность применения новых настроек
+к работающему прокси.
 
 Все доступные опции — в [example.config.toml](example.config.toml).
