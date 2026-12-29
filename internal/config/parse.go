@@ -3,6 +3,7 @@ package config
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"github.com/pelletier/go-toml/v2"
@@ -156,7 +157,7 @@ func Parse(rawData []byte) (*Config, error) {
 	}
 
 	if err := jsonEncoder.Encode(tomlConf); err != nil {
-		panic(err)
+		return nil, errors.New("cannot encode configuration")
 	}
 
 	if err := json.NewDecoder(jsonBuf).Decode(conf); err != nil {
