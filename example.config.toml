@@ -128,10 +128,14 @@ allow-fallback-on-unknown-dc = false
 # IMPORTANT: [secrets] must appear after all global keys (like bind-to,
 # api-bind-to) — in TOML, keys after a [section] belong to that table.
 #
-# Secrets can be changed without a restart: edit this file (atomically,
-# via a temporary file and mv) and send SIGHUP to mtg. Sessions of removed
-# users and of users with a changed secret are closed; other users are not
-# affected. Other options are not reloaded.
+# To reload users, write the complete config to a temporary file in the
+# same directory, rename it over config.toml and send SIGHUP. In Docker,
+# mount a dedicated directory at /config (read-only). Mounting just the
+# file can leave the container reading the old file after a rename.
+# An empty [secrets] table falls back to the top-level secret. Remove the
+# example secret above when using [secrets]. With no valid key the reload
+# fails and existing access stays in effect. Removing a user or changing
+# their secret closes their MTProto connections.
 # [secrets]
 # alice = "ee367a189aee18fa31c190054efd4a8e9573746f726167652e676f6f676c65617069732e636f6d"
 # bob = "ee0123456789abcdef0123456789abcd9573746f726167652e676f6f676c65617069732e636f6d"
@@ -546,9 +550,9 @@ dcs = [1, 2, 3, 4, 5]
 # Streams inside WEB use the secured (obfuscated2) handshake. It is accepted for
 # WEB streams only and does not make the FakeTLS listener accept dd clients.
 [web]
-# WEB users are the [secrets] users: SIGHUP reloads them here as well,
-# closing the WEB sessions of removed and changed users. The options of this
-# section are read only at startup.
+# SIGHUP applies the same users to WEB. To revoke WEB access, remove or
+# replace the old 16-byte key everywhere. Changing only the FakeTLS hostname
+# leaves WEB links and sessions valid. The options below require a restart.
 #
 # Empty (default) disables the WEB mode. Must be a loopback address.
 bind-to = ""

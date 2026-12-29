@@ -20,9 +20,11 @@ import (
 )
 
 type fakeSecretsUpdater struct {
-	mu    sync.Mutex
-	calls []map[string]mtglib.Secret
-	err   error
+	mu      sync.Mutex
+	calls   []map[string]mtglib.Secret
+	results []mtglib.ReloadResult
+	update  mtglib.SecretsUpdate
+	err     error
 }
 
 func (f *fakeSecretsUpdater) UpdateSecrets(secrets map[string]mtglib.Secret) (mtglib.SecretsUpdate, error) {
@@ -31,7 +33,13 @@ func (f *fakeSecretsUpdater) UpdateSecrets(secrets map[string]mtglib.Secret) (mt
 
 	f.calls = append(f.calls, secrets)
 
-	return mtglib.SecretsUpdate{Added: len(secrets)}, f.err
+	return f.update, f.err
+}
+
+func (f *fakeSecretsUpdater) RecordReload(result mtglib.ReloadResult) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.results = append(f.results, result)
 }
 
 func (f *fakeSecretsUpdater) callCount() int {
@@ -56,6 +64,31 @@ func TestReloadSecretsApplies(t *testing.T) {
 
 	require.Len(t, updater.calls, 1)
 	assert.Equal(t, map[string]mtglib.Secret{"alice": alice, "bob": bob}, updater.calls[0])
+}
+
+func TestReloadSecretsReportsUnchanged(t *testing.T) {
+	t.Parallel()
+
+	read := func() (*config.Config, error) {
+		return &config.Config{Secret: mtglib.GenerateSecret("example.com")}, nil
+	}
+
+	for _, tc := range []struct {
+		update mtglib.SecretsUpdate
+		want   string
+	}{
+		{mtglib.SecretsUpdate{}, "reload: secrets unchanged"},
+		{mtglib.SecretsUpdate{Added: 1}, "reload: secrets have been updated"},
+		{mtglib.SecretsUpdate{Removed: 1}, "reload: secrets have been updated"},
+		{mtglib.SecretsUpdate{Changed: 1}, "reload: secrets have been updated"},
+	} {
+		log := newRecordingLogger()
+		updater := &fakeSecretsUpdater{update: tc.update}
+		_, err := reloadSecrets(read, updater, log)
+		require.NoError(t, err)
+		assert.Equal(t, []mtglib.ReloadResult{mtglib.ReloadOK}, updater.results)
+		assert.Equal(t, []string{tc.want}, log.recorded())
+	}
 }
 
 func TestReloadSecretsSingleSecret(t *testing.T) {
@@ -118,6 +151,8 @@ func TestWatchReloadOnSignal(t *testing.T) {
 
 	cancel()
 	<-done
+
+	assert.Equal(t, []mtglib.ReloadResult{mtglib.ReloadOK, mtglib.ReloadOK}, updater.results)
 }
 
 // fakeResolver resolves the hostnames it knows and fails on the rest. It

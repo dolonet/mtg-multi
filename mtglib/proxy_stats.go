@@ -136,6 +136,10 @@ type ProxyStats struct {
 
 	// secretsDigest is the fingerprint of the secret set (see secretSet.digest).
 	secretsDigest atomic.Value // string
+
+	// Published records are immutable. Never hold reloadMu while writing HTTP.
+	reloadMu sync.Mutex
+	reload   *ReloadJSON
 }
 
 // NewProxyStats creates a new ProxyStats instance.
@@ -370,6 +374,16 @@ type StatsResponse struct {
 	// SecretsSHA256 is sha256 of "name=secret(hex)" lines sorted by name and
 	// joined with \n. It changes on every applied key change, not only names.
 	SecretsSHA256 string `json:"secrets_sha256,omitempty"`
+	// Reload is the outcome of configuration reloads (SIGHUP); omitted until
+	// the first one.
+	Reload *ReloadJSON `json:"reload,omitempty"`
+}
+
+// ReloadJSON counts completed SIGHUP reloads since startup.
+type ReloadJSON struct {
+	Attempts       uint64 `json:"attempts"`
+	LastOK         bool   `json:"last_ok"`
+	LastErrorStage string `json:"last_error_stage,omitempty"`
 }
 
 // ThrottleJSON is the throttle portion of the stats JSON response.
@@ -446,6 +460,12 @@ func (s *ProxyStats) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		Throttle:         throttle,
 		Users:            users,
 	}
+
+	// UpdateSecrets publishes its digest before reporting success. Read
+	// the outcome first so a new attempt cannot carry a stale digest.
+	s.reloadMu.Lock()
+	resp.Reload = s.reload
+	s.reloadMu.Unlock()
 
 	if digest, ok := s.secretsDigest.Load().(string); ok {
 		resp.SecretsSHA256 = digest

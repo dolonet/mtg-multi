@@ -19,6 +19,7 @@ const reloadHostCheckTimeout = 5 * time.Second
 
 type secretsUpdater interface {
 	UpdateSecrets(secrets map[string]mtglib.Secret) (mtglib.SecretsUpdate, error)
+	RecordReload(result mtglib.ReloadResult)
 }
 
 // hostResolver is the part of *net.Resolver used to check new hostnames. It
@@ -38,6 +39,7 @@ func reloadSecrets(
 	conf, err := readConfig()
 	if err != nil {
 		logger.WarningError("reload: cannot read config, keeping current secrets", err)
+		proxy.RecordReload(mtglib.ReloadReadError)
 
 		return nil, err
 	}
@@ -47,8 +49,16 @@ func reloadSecrets(
 	update, err := proxy.UpdateSecrets(secrets)
 	if err != nil {
 		logger.WarningError("reload: cannot apply secrets, keeping current secrets", err)
+		proxy.RecordReload(mtglib.ReloadApplyError)
 
 		return nil, fmt.Errorf("cannot apply secrets: %w", err)
+	}
+
+	proxy.RecordReload(mtglib.ReloadOK)
+
+	message := "reload: secrets have been updated"
+	if update.Added == 0 && update.Removed == 0 && update.Changed == 0 {
+		message = "reload: secrets unchanged"
 	}
 
 	logger.
@@ -58,7 +68,7 @@ func reloadSecrets(
 		BindInt("closed_sessions", update.ClosedSessions).
 		// Warning, not Info: by default mtg logs warnings only, and an
 		// operator needs to see the result of every reload.
-		Warning("reload: secrets have been updated")
+		Warning(message)
 
 	return secrets, nil
 }

@@ -15,9 +15,8 @@ type webSecretsUpdater interface {
 // reloadWithWeb applies a reload to the proxy and to the WEB frontend, which
 // has its own user table derived from the same secrets. The WEB table is
 // built first, so a set that WEB cannot take is refused before the proxy
-// changes, and both keep the current secrets. Then the proxy closes the
-// sessions of removed and changed users (the dd and WEB streams alike), and
-// the WEB frontend closes their WEB sessions and bridge tokens.
+// changes, and both keep the current secrets. A FakeTLS hostname change
+// closes authenticated proxy streams but leaves the WEB key unchanged.
 type reloadWithWeb struct {
 	proxy  secretsUpdater
 	web    webSecretsUpdater
@@ -40,7 +39,7 @@ func (r reloadWithWeb) UpdateSecrets(secrets map[string]mtglib.Secret) (mtglib.S
 	r.logger.
 		BindInt("closed_web_sessions", result.ClosedSessions).
 		BindInt("dropped_web_tokens", result.DroppedPending).
-		Warning("reload: web users have been updated")
+		Warning("reload: web user list applied")
 
 	return update, nil
 }
@@ -57,4 +56,8 @@ func webSecrets(secrets map[string]mtglib.Secret) map[string][]byte {
 	}
 
 	return out
+}
+
+func (r reloadWithWeb) RecordReload(result mtglib.ReloadResult) {
+	r.proxy.RecordReload(result)
 }
